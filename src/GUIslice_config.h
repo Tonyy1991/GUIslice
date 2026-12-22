@@ -133,6 +133,7 @@ extern "C" {
   //#include "../configs/esp-tftespi-default-tsc2007.h"
   //#include "../configs/esp-tftespi-default-xpt2046.h"
   //#include "../configs/esp-tftespi-default-xpt2046_int.h"
+  //#include "../configs/esp-tftespi-tdisplay_s3-notouch.h"
 
   // Teensy:
   // ------------------------------------------------------
