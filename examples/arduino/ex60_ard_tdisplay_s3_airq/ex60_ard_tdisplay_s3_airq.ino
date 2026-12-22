@@ -57,7 +57,7 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 
-#define ATMOS_FW_VERSION "1.1.0"
+#define ATMOS_FW_VERSION "1.2.0"
 #include "sensors.h"
 #include "gx_ui.h"
 
@@ -88,7 +88,7 @@
 // ------------------------------------------------
 // GUIslice resources
 // ------------------------------------------------
-enum { E_PG_BOOT = 0, E_PG_MAIN, E_PG_TRENDS, E_PG_SYSTEM };
+enum { E_PG_BOOT = 0, E_PG_MAIN, E_PG_TRENDS, E_PG_BOARDS, E_PG_SYSTEM };
 enum {
   E_EL_SPLASH = 0,
   E_EL_BG_MAIN,
@@ -100,6 +100,9 @@ enum {
   E_EL_BG_TRENDS,
   E_EL_HDR_TRENDS,
   E_EL_TRENDS,
+  E_EL_BG_BOARDS,
+  E_EL_HDR_BOARDS,
+  E_EL_BOARDS,
   E_EL_BG_SYSTEM,
   E_EL_HDR_SYSTEM,
   E_EL_SYSTEM,
@@ -107,10 +110,11 @@ enum {
 };
 enum { E_FONT_TXT = 0, MAX_FONT };
 
-#define MAX_PAGE 4
+#define MAX_PAGE 5
 #define MAX_ELEM_BOOT 1
 #define MAX_ELEM_MAIN 6
 #define MAX_ELEM_TRENDS 3
+#define MAX_ELEM_BOARDS 3
 #define MAX_ELEM_SYSTEM 3
 
 static gslc_tsGui m_gui;
@@ -123,6 +127,8 @@ static gslc_tsElem m_asMainElem[MAX_ELEM_MAIN];
 static gslc_tsElemRef m_asMainElemRef[MAX_ELEM_MAIN];
 static gslc_tsElem m_asTrendsElem[MAX_ELEM_TRENDS];
 static gslc_tsElemRef m_asTrendsElemRef[MAX_ELEM_TRENDS];
+static gslc_tsElem m_asBoardsElem[MAX_ELEM_BOARDS];
+static gslc_tsElemRef m_asBoardsElemRef[MAX_ELEM_BOARDS];
 static gslc_tsElem m_asSystemElem[MAX_ELEM_SYSTEM];
 static gslc_tsElemRef m_asSystemElemRef[MAX_ELEM_SYSTEM];
 
@@ -139,7 +145,12 @@ static float g_splashProg = 0.f;
 
 static bool g_ready = false;  // GUI initialised
 static uint32_t g_lastTick = 0, g_lastHist = 0, g_lastLog = 0;
-static uint32_t g_histVersion = 0;
+static GxAverager g_avg;              // the numbers on the screen are means of GX_AVG_N readings
+static uint32_t g_histTicks = 0;
+static uint32_t g_lastShow = 0;       // last time all averages were renewed together
+static uint32_t g_flashAt = 0;        // start of the blink, valid while g_m.flashMask != 0
+static uint32_t g_showVersion = 0;    // changes when anything on the cards does
+#define FLASH_MS 900
 static uint32_t g_sig[E_EL_COUNT];
 static uint32_t g_drawnAt[E_EL_COUNT];
 
@@ -200,6 +211,7 @@ static void rdTemp(GxCanvas& cv, const void* c, GxRect r) { gxDrawMetricCard(cv,
 static void rdRh(GxCanvas& cv, const void* c, GxRect r) { gxDrawMetricCard(cv, *(const GxModel*)c, r, GX_CARD_RH); }
 static void rdVoc(GxCanvas& cv, const void* c, GxRect r) { gxDrawMetricCard(cv, *(const GxModel*)c, r, GX_CARD_VOC); }
 static void rdTrends(GxCanvas& cv, const void* c, GxRect r) { gxDrawTrends(cv, *(const GxModel*)c, r); }
+static void rdBoards(GxCanvas& cv, const void* c, GxRect r) { gxDrawBoards(cv, *(const GxModel*)c, r); }
 static void rdSystem(GxCanvas& cv, const void* c, GxRect r) { gxDrawSystem(cv, *(const GxModel*)c, r); }
 
 // One draw callback for every element: dispatch on the element ID.
@@ -218,12 +230,14 @@ static bool CbDraw(void* pvGui, void* pvElemRef, gslc_teRedrawType eRedraw) {
       case E_EL_SPLASH: fn = rdSplash; break;
       case E_EL_HDR_MAIN:
       case E_EL_HDR_TRENDS:
+      case E_EL_HDR_BOARDS:
       case E_EL_HDR_SYSTEM: fn = rdHeader; break;
       case E_EL_CO2: fn = rdCo2; break;
       case E_EL_TEMP: fn = rdTemp; break;
       case E_EL_RH: fn = rdRh; break;
       case E_EL_VOC: fn = rdVoc; break;
       case E_EL_TRENDS: fn = rdTrends; break;
+      case E_EL_BOARDS: fn = rdBoards; break;
       case E_EL_SYSTEM: fn = rdSystem; break;
       default: fn = rdPage; break;  // page background
     }
@@ -248,6 +262,7 @@ static bool InitGUIslice() {
   gslc_PageAdd(&m_gui, E_PG_BOOT, m_asBootElem, MAX_ELEM_BOOT, m_asBootElemRef, MAX_ELEM_BOOT);
   gslc_PageAdd(&m_gui, E_PG_MAIN, m_asMainElem, MAX_ELEM_MAIN, m_asMainElemRef, MAX_ELEM_MAIN);
   gslc_PageAdd(&m_gui, E_PG_TRENDS, m_asTrendsElem, MAX_ELEM_TRENDS, m_asTrendsElemRef, MAX_ELEM_TRENDS);
+  gslc_PageAdd(&m_gui, E_PG_BOARDS, m_asBoardsElem, MAX_ELEM_BOARDS, m_asBoardsElemRef, MAX_ELEM_BOARDS);
   gslc_PageAdd(&m_gui, E_PG_SYSTEM, m_asSystemElem, MAX_ELEM_SYSTEM, m_asSystemElemRef, MAX_ELEM_SYSTEM);
   m_gui.sImgRefBkgnd = gslc_GetImageFromRam(g_noBkgnd, GSLC_IMGREF_FMT_RAW1);  // see g_noBkgnd
 
@@ -263,6 +278,10 @@ static bool InitGUIslice() {
   addPanel(E_EL_BG_TRENDS, E_PG_TRENDS, kGxFull);
   addPanel(E_EL_HDR_TRENDS, E_PG_TRENDS, kGxHeader);
   addPanel(E_EL_TRENDS, E_PG_TRENDS, kGxBigCard);
+
+  addPanel(E_EL_BG_BOARDS, E_PG_BOARDS, kGxFull);
+  addPanel(E_EL_HDR_BOARDS, E_PG_BOARDS, kGxHeader);
+  addPanel(E_EL_BOARDS, E_PG_BOARDS, kGxBigCard);
 
   addPanel(E_EL_BG_SYSTEM, E_PG_SYSTEM, kGxFull);
   addPanel(E_EL_HDR_SYSTEM, E_PG_SYSTEM, kGxHeader);
@@ -286,15 +305,7 @@ static void Splash(const char* msg, float progress) {
 // ------------------------------------------------
 // Model update
 // ------------------------------------------------
-static void Ease(float& shown, float target, float k, float snap) {
-  float d = target - shown;
-  if (fabsf(d) <= snap) shown = target;
-  else shown += d * k;
-}
-
 static void UpdateModel(uint32_t now) {
-  float dt = (float)(now - g_lastTick) * 0.001f;
-  if (dt > 0.5f) dt = 0.5f;
   g_lastTick = now;
 
   g_m.shtSt = S.shtSt;
@@ -306,87 +317,75 @@ static void UpdateModel(uint32_t now) {
   g_m.foundN = S.foundN;
   memcpy(g_m.foundAddr, S.found, S.foundN < sizeof(g_m.foundAddr) ? S.foundN : sizeof(g_m.foundAddr));
   if (g_m.foundN > sizeof(g_m.foundAddr)) g_m.foundN = sizeof(g_m.foundAddr);
-
-  // Temperature / humidity: SHT45 (+-0.1 C) first, SCD41 as a fallback
-  bool th = S.shtValid;
-  float t = S.shtT, rh = S.shtRH;
-  g_m.thFromScd = false;
-  if (!th && S.scdValid) {
-    th = true;
-    t = S.scdT;
-    rh = S.scdRH;
-    g_m.thFromScd = true;
-  }
-  bool wasT = g_m.tValid;
-  g_m.tValid = g_m.rhValid = th;
-  if (th) {
-    g_m.tC = t;
-    g_m.rh = rh;
-    g_m.dewC = gxDewPoint(t, rh);
-    g_m.feelsC = gxHeatIndex(t, rh);
-    g_m.feelsValid = gxHeatIndexApplies(t, rh, g_m.feelsValid);
-    if (t < g_m.tMin) g_m.tMin = t;
-    if (t > g_m.tMax) g_m.tMax = t;
-    if (rh < g_m.rhMin) g_m.rhMin = rh;
-    if (rh > g_m.rhMax) g_m.rhMax = rh;
-  }
-  bool wasCo2 = g_m.co2Valid;
-  g_m.co2Valid = S.scdValid;
-  if (S.scdValid) g_m.co2 = S.co2;
-  bool wasVoc = g_m.vocValid;
-  g_m.vocValid = S.vocValid;
-  g_m.noxValid = S.noxValid;
-  if (S.vocValid) g_m.voc = (float)S.vocIdx;
-  if (S.noxValid) g_m.nox = (float)S.noxIdx;
   g_m.vocWarmupS = snsVocWarmupLeft(S);
   g_m.vocSettling = S.vocValid && S.vocSamples < 120;
 
-  // eased display values (first valid sample snaps)
-  float k = 1.f - expf(-dt / 0.22f);
-  if (g_m.tValid) {
-    if (!wasT) {
-      g_m.tShow = g_m.tC;
-      g_m.rhShow = g_m.rh;
-    }
-    Ease(g_m.tShow, g_m.tC, k, 0.004f);
-    Ease(g_m.rhShow, g_m.rh, k, 0.004f);
+  // Collect the readings; the screen gets their averages
+  GxReadings r;
+  r.shtOk = S.shtValid;
+  r.scdOk = S.scdValid;
+  r.vocOk = S.vocValid;
+  r.noxOk = S.noxValid;
+  r.shtN = S.shtCount;
+  r.scdN = S.scdCount;
+  r.sgpN = S.sgpCount;
+  r.shtT = S.shtT;
+  r.shtRH = S.shtRH;
+  r.scdT = S.scdT;
+  r.scdRH = S.scdRH;
+  r.co2 = S.co2;
+  r.voc = (float)S.vocIdx;
+  r.nox = (float)S.noxIdx;
+  static uint32_t chipAt = 0;  // the thermometer inside the ESP32-S3, once a second
+  static uint32_t chipN = 0;
+  static float chipT = NAN;
+  if (chipN == 0 || now - chipAt >= 1000U) {
+    chipAt = now;
+    chipN++;
+    chipT = temperatureRead();
   }
-  if (g_m.co2Valid) {
-    if (!wasCo2) g_m.co2Show = g_m.co2;
-    Ease(g_m.co2Show, g_m.co2, k, 0.4f);
-  }
-  if (g_m.vocValid) {
-    if (!wasVoc) g_m.vocShow = g_m.voc;
-    Ease(g_m.vocShow, g_m.voc, k, 0.4f);
-  }
+  r.chipOk = chipT > -40.f && chipT < 125.f;  // false for NAN: no reading
+  r.chipN = chipN;
+  r.chipT = chipT;
+  g_avg.feed(r);
 
-  // 5 s history + trend model
+  // 5 s history; every GX_SHOW_PERIOD_S all numbers are renewed in one go
+  bool slot = false, tick = false;
   if (now - g_lastHist >= (uint32_t)GX_HIST_PERIOD_S * 1000U) {
     g_lastHist += (uint32_t)GX_HIST_PERIOD_S * 1000U;  // fixed grid, no drift
     if (now - g_lastHist >= (uint32_t)GX_HIST_PERIOD_S * 1000U) g_lastHist = now;
-    if (g_m.tValid) {
-      g_m.hT.push(g_m.tC);
-      g_m.hRH.push(g_m.rh);
-    } else {
-      g_m.hT.pushGap();
-      g_m.hRH.pushGap();
-    }
-    if (g_m.co2Valid) g_m.hCO2.push(g_m.co2);
-    else g_m.hCO2.pushGap();
-    if (g_m.vocValid) g_m.hVOC.push(g_m.voc);
-    else g_m.hVOC.pushGap();
-    gxModelUpdateTrends(g_m);
-    g_histVersion++;
+    slot = true;
+    tick = (++g_histTicks % (GX_SHOW_PERIOD_S / GX_HIST_PERIOD_S)) == 0;
+    gxPushHistory(g_m, g_avg, r);
   }
+  const uint8_t fresh = gxPublish(g_m, g_avg, tick);
+  if (slot) gxModelUpdateTrends(g_m);
+  if (tick) g_lastShow = now;
+  if (tick || fresh) g_showVersion++;
+  if (fresh) {
+    g_m.flashMask = fresh;
+    g_flashAt = now;
+  }
+  const uint32_t since = now - g_flashAt;
+  if (g_m.flashMask && since < FLASH_MS) {
+    const float left = 1.f - (float)since / (float)FLASH_MS;
+    g_m.flash = left * left;
+  } else {
+    g_m.flash = 0.f;
+    g_m.flashMask = 0;
+  }
+  const uint32_t step = (now - g_lastShow) / ((uint32_t)GX_SHOW_PERIOD_S * 100U);
+  g_m.avgStep = (uint8_t)(step > 10U ? 10U : step);
 
   g_m.uptimeS = (uint32_t)(esp_timer_get_time() / 1000000LL);  // 64-bit source: no reset after 49 days
-  g_m.pulse = (float)(now % 2000U) / 2000.f;
   g_m.heapKB = ESP.getFreeHeap() / 1024U;
   g_m.psramKB = ESP.getFreePsram() / 1024U;
 #if defined(ATMOS_CLOUD)
   AtmosCloudStatus cs;
   atmosCloudGetStatus(&cs);
   g_m.cloudSt = cs.state;
+  g_m.cloudWhy = cs.why;
+  g_m.cloudCode = cs.lastHttp;
   memcpy(g_m.cloudId, cs.id, sizeof(g_m.cloudId));
 #endif
 }
@@ -403,52 +402,45 @@ static uint32_t Signature(int id) {
   switch (id) {
     case E_EL_HDR_MAIN:
     case E_EL_HDR_TRENDS:
+    case E_EL_HDR_BOARDS:
     case E_EL_HDR_SYSTEM:
       h = Mix(h, m.page);
       h = Mix(h, (int32_t)m.uptimeS);
-      h = Mix(h, (int32_t)(m.pulse * 20.f));
+      h = Mix(h, m.avgStep);
+      h = Mix(h, Q(m.flash, 12.f));
       h = Mix(h, m.shtSt * 16 + m.scdSt * 4 + m.sgpSt);
       return h;
     case E_EL_CO2:
-      h = Mix(h, m.co2Valid);
-      h = Mix(h, m.scdSt);
-      h = Mix(h, Q(m.co2Show, 1.f));
-      h = Mix(h, m.aiFitValid);
-      h = Mix(h, m.aiDir);
-      h = Mix(h, m.aiDir ? Q(m.aiSlopePerMin, 1.f) : 0);
+      h = Mix(h, (int32_t)g_showVersion);
+      h = Mix(h, m.co2Valid * 4 + m.scdSt);
+      h = Mix(h, m.co2Valid ? -1 : m.co2N);
+      h = Mix(h, (m.flashMask & GX_NEW_CO2) ? Q(m.flash, 12.f) : 0);
       return h;
     case E_EL_TEMP:
-      h = Mix(h, m.tValid);
-      h = Mix(h, Q(m.tShow, 10.f));
-      h = Mix(h, m.feelsValid ? Q(m.feelsC, 10.f) : 0);
-      h = Mix(h, m.tTrendValid ? Q(m.tTrend10, 10.f) : 0);
-      h = Mix(h, (int32_t)g_histVersion);
-      h = Mix(h, m.shtSt * 4 + m.scdSt);
-      return h;
     case E_EL_RH:
-      h = Mix(h, m.rhValid);
-      h = Mix(h, Q(m.rhShow, 10.f));
-      h = Mix(h, Q(m.dewC, 10.f));
-      h = Mix(h, (int32_t)g_histVersion);
-      h = Mix(h, m.shtSt * 4 + m.scdSt);
+      h = Mix(h, (int32_t)g_showVersion);
+      h = Mix(h, m.tValid * 16 + m.shtSt * 4 + m.scdSt);
+      h = Mix(h, m.tValid ? -1 : m.thN);
+      h = Mix(h, (m.flashMask & GX_NEW_TH) ? Q(m.flash, 12.f) : 0);
       return h;
     case E_EL_VOC:
-      h = Mix(h, m.vocValid);
-      h = Mix(h, Q(m.vocShow, 1.f));
-      h = Mix(h, m.noxValid ? Q(m.nox, 1.f) : -1);
+      h = Mix(h, (int32_t)g_showVersion);
+      h = Mix(h, m.vocValid * 4 + m.sgpSt);
+      h = Mix(h, m.vocValid ? -1 : m.vocN);
       h = Mix(h, m.vocWarmupS);
       h = Mix(h, m.vocSettling);
-      h = Mix(h, m.sgpSt);
-      h = Mix(h, (int32_t)g_histVersion);
+      h = Mix(h, (m.flashMask & GX_NEW_VOC) ? Q(m.flash, 12.f) : 0);
       return h;
     case E_EL_TRENDS:
-      h = Mix(h, (int32_t)g_histVersion);
-      h = Mix(h, m.aiState);
-      h = Mix(h, m.aiEtaMin);
+      h = Mix(h, (int32_t)g_showVersion);
       h = Mix(h, m.co2Valid * 4 + m.scdSt);
-      h = Mix(h, Q(m.tShow, 10.f));
-      h = Mix(h, Q(m.rhShow, 1.f));
+      h = Mix(h, m.co2Valid ? -1 : m.co2N);
       h = Mix(h, m.tValid);
+      return h;
+    case E_EL_BOARDS:
+      h = Mix(h, (int32_t)g_showVersion);
+      h = Mix(h, m.chipValid * 8 + m.scdBoardValid * 4 + m.roomValid * 2 + m.sgp41);
+      h = Mix(h, m.runState);
       return h;
     case E_EL_SYSTEM:
       h = Mix(h, (int32_t)m.uptimeS);
@@ -457,7 +449,7 @@ static uint32_t Signature(int id) {
       h = Mix(h, m.foundN);
       h = Mix(h, m.sda * 64 + m.scl);
       h = Mix(h, m.vocWarmupS > 0);
-      h = Mix(h, m.cloudSt);
+      h = Mix(h, m.cloudSt * 16 + m.cloudWhy);
       h = Mix(h, m.thFromScd);
       return h;
     default: return 0;
@@ -468,15 +460,15 @@ static uint32_t Signature(int id) {
 // never draws the whole page and the sensors and buttons stay responsive.
 // Elements that change all the time are also limited to a sensible rate.
 static void FlagOne(uint32_t now) {
-  static const uint8_t kFirst[3] = {E_EL_HDR_MAIN, E_EL_HDR_TRENDS, E_EL_HDR_SYSTEM};
-  static const uint8_t kCount[3] = {5, 2, 2};
+  static const uint8_t kFirst[4] = {E_EL_HDR_MAIN, E_EL_HDR_TRENDS, E_EL_HDR_BOARDS, E_EL_HDR_SYSTEM};
+  static const uint8_t kCount[4] = {5, 2, 2, 2};
   static uint8_t next = 0;
   int first = kFirst[g_m.page], n = kCount[g_m.page];
   for (int k = 0; k < n; k++) {
     int id = first + (next + k) % n;
     uint32_t minMs = 66;
-    if (id == E_EL_TRENDS || id == E_EL_SYSTEM) minMs = 250;
-    else if (id == first) minMs = 100;            // header: LIVE pulse
+    if (id == E_EL_TRENDS || id == E_EL_BOARDS || id == E_EL_SYSTEM) minMs = 250;
+    else if (id == first) minMs = 100;            // header: clock and LIVE dot
     if (g_m.bgMode == 0) minMs = minMs * 5 + 200;  // no background cache: drawing is slow
     if (now - g_drawnAt[id] < minMs) continue;
     uint32_t sig = Signature(id);
@@ -489,7 +481,7 @@ static void FlagOne(uint32_t now) {
 }
 
 static void GotoPage(int idx) {
-  static const int16_t kPages[3] = {E_PG_MAIN, E_PG_TRENDS, E_PG_SYSTEM};
+  static const int16_t kPages[4] = {E_PG_MAIN, E_PG_TRENDS, E_PG_BOARDS, E_PG_SYSTEM};
   g_m.page = (uint8_t)idx;
   for (int id = 0; id < E_EL_COUNT; id++) g_sig[id] = Signature(id);
   gslc_SetPageCur(&m_gui, kPages[idx]);  // GUIslice redraws the whole page
@@ -536,7 +528,7 @@ static void LogTick(uint32_t now) {
 }
 
 // ------------------------------------------------
-// Wi-Fi uplink: hand over the newest readings (never blocks)
+// Wi-Fi uplink: hand over the values on the screen (never blocks)
 // ------------------------------------------------
 #if defined(ATMOS_CLOUD)
 static void CloudTick(uint32_t now) {
@@ -556,6 +548,11 @@ static void CloudTick(uint32_t now) {
   c.sgpSt = g_m.sgpSt;
   c.sgp41 = g_m.sgp41;
   c.uptimeS = g_m.uptimeS;
+  c.chipValid = g_m.chipValid;
+  c.chipC = g_m.chipC;
+  c.scdBoardValid = g_m.scdBoardValid;
+  c.scdBoardC = g_m.scdBoardC;
+  c.runH = g_m.runState == GX_RUN_STEADY ? 24 : (g_m.runState == GX_RUN_RISING ? (int8_t)gxClampf(g_m.runH + 0.5f, 1.f, 23.f) : (g_m.runState == GX_RUN_TOO_HOT ? 0 : -1));
   atmosCloudLoop(now, c);
 }
 #endif
@@ -610,7 +607,8 @@ void setup() {
   delay(300);
   attachInterruptArg(PIN_BTN_PREV, OnButton, &g_btnPrev, CHANGE);
   attachInterruptArg(PIN_BTN_NEXT, OnButton, &g_btnNext, CHANGE);
-  g_lastTick = g_lastHist = millis();
+  g_avg.clear();
+  g_lastTick = g_lastHist = g_lastShow = millis();
   UpdateModel(millis());
   GotoPage(0);
 }
@@ -629,7 +627,7 @@ void loop() {
   int step = TakePresses(g_btnNext) - TakePresses(g_btnPrev);
   if (step != 0) GotoPage((g_m.page + step + 9) % 3);
 
-  if (now - g_lastTick >= 33) UpdateModel(now);  // ~30 fps animation tick
+  if (now - g_lastTick >= 33) UpdateModel(now);  // often enough for the blink (~30 fps)
   FlagOne(now);
   gslc_Update(&m_gui);
 #if defined(ATMOS_CLOUD)

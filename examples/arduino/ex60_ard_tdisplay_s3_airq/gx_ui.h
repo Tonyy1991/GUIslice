@@ -14,6 +14,7 @@
 #include "gx_font_label.h"
 #include "gx_font_small.h"
 #include "gx_font_title.h"
+#include "gx_font_thai.h"
 
 #include <stdio.h>
 
@@ -59,6 +60,78 @@ struct GxSeries {
       c++;
     }
     return c;
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Averaging: a number on the screen is the mean of the last GX_AVG_N readings of
+// its sensor. The numbers change together, once per GX_SHOW_PERIOD_S, and stand
+// still in between. Nothing is shown before the first GX_AVG_N readings are in.
+// Readings arrive once a second (SHT45, SGP4x) or every 5 s (SCD41).
+// -----------------------------------------------------------------------------
+#ifndef GX_AVG_N
+#define GX_AVG_N 10
+#endif
+#ifndef GX_SHOW_PERIOD_S
+#define GX_SHOW_PERIOD_S 10
+#endif
+#if GX_AVG_N < 1 || GX_AVG_N > 60
+#error "GX_AVG_N must be 1..60"
+#endif
+#if GX_SHOW_PERIOD_S < GX_HIST_PERIOD_S || GX_SHOW_PERIOD_S % GX_HIST_PERIOD_S != 0
+#error "GX_SHOW_PERIOD_S must be a multiple of GX_HIST_PERIOD_S"
+#endif
+
+struct GxMean {
+  float v[GX_AVG_N];
+  uint8_t n, at;
+  void clear() { n = at = 0; }
+  void push(float x) {
+    v[at] = x;
+    at = (uint8_t)((at + 1) % GX_AVG_N);
+    if (n < GX_AVG_N) n++;
+  }
+  bool full() const { return n == GX_AVG_N; }
+  float mean() const {
+    float s = 0.f;
+    for (int i = 0; i < n; i++) s += v[i];
+    return n ? s / (float)n : 0.f;
+  }
+};
+
+// Newest readings of the sensor driver. The counters tell a new reading from an
+// old one that is still there.
+struct GxReadings {
+  bool shtOk, scdOk, vocOk, noxOk, chipOk;
+  uint32_t shtN, scdN, sgpN, chipN;
+  float shtT, shtRH, scdT, scdRH, co2, voc, nox;
+  float chipT;  // temperature inside the ESP32-S3
+};
+
+struct GxAverager {
+  GxMean shtT, shtRH, scdT, scdRH, co2, voc, nox, chipT;
+  uint32_t shtSeen, scdSeen, sgpSeen, chipSeen;
+  void clear() { memset(this, 0, sizeof(*this)); }
+  // Call often: takes every reading once. A sensor that was lost starts over.
+  void feed(const GxReadings& r) {
+    take(shtT, r.shtOk, r.shtN != shtSeen, r.shtT);
+    take(shtRH, r.shtOk, r.shtN != shtSeen, r.shtRH);
+    take(scdT, r.scdOk, r.scdN != scdSeen, r.scdT);
+    take(scdRH, r.scdOk, r.scdN != scdSeen, r.scdRH);
+    take(co2, r.scdOk, r.scdN != scdSeen, r.co2);
+    take(voc, r.vocOk, r.sgpN != sgpSeen, r.voc);
+    take(nox, r.noxOk, r.sgpN != sgpSeen, r.nox);
+    take(chipT, r.chipOk, r.chipN != chipSeen, r.chipT);
+    shtSeen = r.shtN;
+    scdSeen = r.scdN;
+    sgpSeen = r.sgpN;
+    chipSeen = r.chipN;
+  }
+
+ private:
+  static void take(GxMean& m, bool ok, bool isNew, float x) {
+    if (!ok) m.clear();
+    else if (isNew) m.push(x);
   }
 };
 
@@ -134,6 +207,18 @@ enum GxAiState : uint8_t { GX_AI_LEARNING = 0, GX_AI_STABLE, GX_AI_RISING, GX_AI
 
 enum GxCloudState : uint8_t { GX_CLOUD_OFF = 0, GX_CLOUD_CONNECTING, GX_CLOUD_WIFI, GX_CLOUD_ONLINE, GX_CLOUD_ERROR };
 
+enum GxCloudWhy : uint8_t { GX_WHY_NONE = 0, GX_WHY_NO_AP, GX_WHY_PASSWORD, GX_WHY_JOIN, GX_WHY_DHCP, GX_WHY_SERVER, GX_WHY_HTTP };
+
+// The SCD41 reports the air temperature: it subtracts 4 C (its factory setting)
+// from what its own chip measures. The chip itself is that much warmer.
+#define GX_SCD_OFFSET_C 4.0f
+// Highest temperature inside the ESP32-S3 that this program calls acceptable.
+// The ESP32-S3R8 is specified for 65 C of ambient air, and its built-in sensor is
+// specified up to 80 C in the range that the Arduino core selects.
+#define GX_CHIP_LIMIT_C 80.0f
+
+enum GxRunState : uint8_t { GX_RUN_MEASURING = 0, GX_RUN_WARMUP, GX_RUN_STEADY, GX_RUN_RISING, GX_RUN_TOO_HOT };
+
 struct GxModel {
   // sensors
   uint8_t shtSt, scdSt, sgpSt;
@@ -142,12 +227,23 @@ struct GxModel {
   uint8_t foundN;
   int sda, scl;
 
-  // live values (use *Valid flags)
+  // values on the screen: averages, see GxAverager (use *Valid flags)
   bool tValid, rhValid, co2Valid, vocValid, noxValid;
   float tC, rh, co2, voc, nox;
+  uint8_t thN, co2N, vocN;  // readings in the average (GX_AVG_N = complete)
 
-  // animated values shown on screen (eased toward the live values)
-  float tShow, rhShow, co2Show, vocShow;
+  // how warm the boards are (averages as well)
+  bool chipValid, scdBoardValid, roomValid;
+  float chipC;      // inside the ESP32-S3
+  float scdBoardC;  // at the sensor chip of the SCD41
+  float roomC;      // SHT45: the air, everything else is compared with it
+  uint8_t runState; // GX_RUN_*: how long the main board can go on like this
+  float runH;       // GX_RUN_RISING: hours until GX_CHIP_LIMIT_C
+
+  // one soft blink when the averages are renewed
+  float flash;        // 1 = just renewed, fades to 0
+  uint8_t flashMask;  // GX_NEW_*: what was renewed
+  uint8_t avgStep;    // tenths of GX_SHOW_PERIOD_S since the last renewal, 0..10
 
   // session min / max
   float tMin, tMax, rhMin, rhMax;
@@ -167,11 +263,10 @@ struct GxModel {
   bool tTrendValid;
 
   // history (5 s period)
-  GxSeries hT, hRH, hCO2, hVOC;
+  GxSeries hT, hRH, hCO2, hVOC, hChip;
 
   // misc
   uint32_t uptimeS;
-  float pulse;           // 0..1 breathing animation for the LIVE dot
   uint8_t page, pageCount;
   int vocWarmupS;        // > 0: seconds left of the VOC algorithm's 45 s start-up
   bool vocSettling;      // first ~2 minutes after the warm-up: index still adapting
@@ -179,6 +274,8 @@ struct GxModel {
   uint32_t heapKB, psramKB;
   uint8_t bgMode;        // background cache: 2 = PSRAM, 1 = compact (internal RAM), 0 = none
   uint8_t cloudSt;       // GxCloudState
+  uint8_t cloudWhy;      // GxCloudWhy: what went wrong the last time
+  int cloudCode;         // HTTP status, or the negative error code of the upload
   char cloudId[13];      // public id of the device dashboard
   bool demo;
 };
@@ -187,7 +284,7 @@ static inline void gxModelInit(GxModel& m) {
   memset(&m, 0, sizeof(m));
   m.sda = m.scl = -1;
   m.aiEtaMin = -1;
-  m.pageCount = 3;
+  m.pageCount = 4;
   m.bgMode = 2;
   m.tMin = m.rhMin = 1e9f;
   m.tMax = m.rhMax = -1e9f;
@@ -221,6 +318,153 @@ static inline bool gxHeatIndexApplies(float tC, float rh, bool wasOn) {
   float T = tC * 9.f / 5.f + 32.f;
   float simple = 0.5f * (T + 61.f + (T - 68.f) * 1.2f + rh * 0.094f);
   return (simple + T) * 0.5f >= (wasOn ? 79.f : 80.f);
+}
+
+enum { GX_NEW_TH = 1, GX_NEW_CO2 = 2, GX_NEW_VOC = 4 };
+
+// -----------------------------------------------------------------------------
+// Levels: is this value fine or not? The same limits are used by the web page
+// (web/public/js/levels.mjs of the ATMOS project).
+//   CO2      1000 / 2000 ppm: guide values for indoor air of the German
+//            Environment Agency (UBA); 5000 ppm: 8 h occupational limit (OSHA,
+//            NIOSH, ACGIH)
+//   heat     feels-like temperature 33 / 42 C: heat index classes of the Thai
+//            Department of Health; below 18 C: WHO housing guideline
+//   humidity 30..65 %: comfort, above 80 %: mould grows. Not a health limit.
+//   VOC      Sensirion index, 100 = average of the last day. Not a health limit.
+//   chip     60 / 70 / 80 C: chosen for this program, see GX_CHIP_LIMIT_C
+// -----------------------------------------------------------------------------
+enum GxLevel : uint8_t { GX_LV_SAFE = 0, GX_LV_WATCH, GX_LV_BAD, GX_LV_DANGER };
+
+// A scale of up to five zones: zone i goes from at[i] to at[i + 1] and is drawn
+// from pos[i] to pos[i + 1] (0..1 of the bar or ring).
+struct GxZones {
+  uint8_t n;
+  float at[6], pos[6];
+  uint8_t lv[5];
+};
+static const GxZones kGxZonesCo2 = {4, {400, 1000, 2000, 5000, 10000}, {0, .42f, .70f, .90f, 1}, {GX_LV_SAFE, GX_LV_WATCH, GX_LV_BAD, GX_LV_DANGER}};
+static const GxZones kGxZonesHeat = {4, {8, 18, 33, 42, 54}, {0, .18f, .56f, .80f, 1}, {GX_LV_WATCH, GX_LV_SAFE, GX_LV_WATCH, GX_LV_DANGER}};
+static const GxZones kGxZonesRh = {5, {0, 20, 30, 65, 80, 100}, {0, .20f, .30f, .65f, .80f, 1}, {GX_LV_BAD, GX_LV_WATCH, GX_LV_SAFE, GX_LV_WATCH, GX_LV_BAD}};
+static const GxZones kGxZonesVoc = {3, {0, 150, 250, 500}, {0, .45f, .70f, 1}, {GX_LV_SAFE, GX_LV_WATCH, GX_LV_BAD}};
+static const GxZones kGxZonesChip = {4, {20, 60, 70, 80, 95}, {0, .55f, .72f, .88f, 1}, {GX_LV_SAFE, GX_LV_WATCH, GX_LV_BAD, GX_LV_DANGER}};
+
+static inline uint8_t gxZoneLevel(const GxZones& z, float v) {
+  int i = 0;
+  while (i + 1 < z.n && v >= z.at[i + 1]) i++;
+  return z.lv[i];
+}
+static inline float gxZonePos(const GxZones& z, float v) {
+  if (!(v > z.at[0])) return 0.f;
+  for (int i = 0; i < z.n; i++)
+    if (v < z.at[i + 1]) return z.pos[i] + (z.pos[i + 1] - z.pos[i]) * (v - z.at[i]) / (z.at[i + 1] - z.at[i]);
+  return 1.f;
+}
+static inline const char* gxLevelWord(uint8_t lv) {
+  static const char* const w[] = {GX_TH_SAFE, GX_TH_WATCH, GX_TH_BAD, GX_TH_DANGER};
+  return w[lv & 3];
+}
+// For values that have no health limit: "normal" instead of "safe"
+static inline const char* gxComfortWord(uint8_t lv) {
+  return lv == GX_LV_SAFE ? GX_TH_NORMAL : gxLevelWord(lv);
+}
+static inline const char* gxHeatWord(uint8_t lv) {
+  static const char* const w[] = {GX_TH_NORMAL, GX_TH_WARM, GX_TH_HOT, GX_TH_VHOT};
+  return w[lv & 3];
+}
+
+// How long can the main board go on like this? The chip temperature of the last
+// 15 minutes is continued as a straight line up to GX_CHIP_LIMIT_C. This is about
+// heat only; it says nothing about wear. In the first half hour the board is still
+// warming up, and a line would reach the limit although the curve never does.
+static inline void gxUpdateRun(GxModel& m) {
+  m.runH = 0.f;
+  GxFit f;
+  if (!m.chipValid) m.runState = GX_RUN_MEASURING;
+  else if (m.chipC >= GX_CHIP_LIMIT_C) m.runState = GX_RUN_TOO_HOT;
+  else if (!m.hChip.lastValid() || !gxFitLast(m.hChip, 180, f) || f.n < 60) m.runState = GX_RUN_MEASURING;
+  else {
+    const float perHour = f.slope * (3600.f / GX_HIST_PERIOD_S);
+    m.runState = GX_RUN_STEADY;
+    if (perHour > 0.f && f.slope > 3.f * f.slopeSe) {
+      m.runH = (GX_CHIP_LIMIT_C - m.chipC) / perHour;
+      if (m.runH < 24.f) m.runState = m.uptimeS < 1800U ? GX_RUN_WARMUP : GX_RUN_RISING;
+    }
+  }
+}
+
+// Copies the averages into the model: all of them on a tick, otherwise only what
+// has just become available, was lost or comes from another sensor now.
+// Temperature / humidity: SHT45 (+-0.1 C) first, SCD41 as a fallback.
+// Returns GX_NEW_* bits of the values that were renewed.
+static inline uint8_t gxPublish(GxModel& m, const GxAverager& a, bool tick) {
+  uint8_t fresh = 0;
+  const bool th = a.shtT.full() || a.scdT.full();
+  const bool fromScd = th && !a.shtT.full();
+  if (th && (tick || !m.tValid || fromScd != m.thFromScd)) {
+    m.tC = fromScd ? a.scdT.mean() : a.shtT.mean();
+    m.rh = fromScd ? a.scdRH.mean() : a.shtRH.mean();
+    m.dewC = gxDewPoint(m.tC, m.rh);
+    m.feelsC = gxHeatIndex(m.tC, m.rh);
+    m.feelsValid = gxHeatIndexApplies(m.tC, m.rh, m.feelsValid);
+    if (m.tC < m.tMin) m.tMin = m.tC;
+    if (m.tC > m.tMax) m.tMax = m.tC;
+    if (m.rh < m.rhMin) m.rhMin = m.rh;
+    if (m.rh > m.rhMax) m.rhMax = m.rh;
+    fresh |= GX_NEW_TH;
+  }
+  m.tValid = m.rhValid = th;
+  m.thFromScd = fromScd;
+  m.thN = a.shtT.n > a.scdT.n ? a.shtT.n : a.scdT.n;
+
+  if (a.co2.full() && (tick || !m.co2Valid)) {
+    m.co2 = a.co2.mean();
+    fresh |= GX_NEW_CO2;
+  }
+  m.co2Valid = a.co2.full();
+  m.co2N = a.co2.n;
+
+  if (a.voc.full() && (tick || !m.vocValid)) {
+    m.voc = a.voc.mean();
+    fresh |= GX_NEW_VOC;
+  }
+  if (a.nox.full() && (tick || !m.noxValid)) {
+    m.nox = a.nox.mean();
+    fresh |= GX_NEW_VOC;
+  }
+  m.vocValid = a.voc.full();
+  m.noxValid = a.nox.full();
+  m.vocN = a.voc.n;
+
+  // the boards
+  if (a.chipT.full() && (tick || !m.chipValid)) m.chipC = a.chipT.mean();
+  m.chipValid = a.chipT.full();
+  if (a.scdT.full() && (tick || !m.scdBoardValid)) m.scdBoardC = a.scdT.mean() + GX_SCD_OFFSET_C;
+  m.scdBoardValid = a.scdT.full();
+  if (a.shtT.full() && (tick || !m.roomValid)) m.roomC = a.shtT.mean();
+  m.roomValid = a.shtT.full();
+  return fresh;
+}
+
+// One slot of history (every GX_HIST_PERIOD_S). Temperature, humidity and VOC
+// are running averages. CO2 is the plain reading: the SCD41 delivers exactly one
+// per slot, and the significance test of the trend model needs readings that do
+// not share data with their neighbours.
+static inline void gxPushHistory(GxModel& m, const GxAverager& a, const GxReadings& r) {
+  const bool sht = a.shtT.full();
+  if (sht || a.scdT.full()) {
+    m.hT.push(sht ? a.shtT.mean() : a.scdT.mean());
+    m.hRH.push(sht ? a.shtRH.mean() : a.scdRH.mean());
+  } else {
+    m.hT.pushGap();
+    m.hRH.pushGap();
+  }
+  if (r.scdOk) m.hCO2.push(r.co2);
+  else m.hCO2.pushGap();
+  if (a.voc.full()) m.hVOC.push(a.voc.mean());
+  else m.hVOC.pushGap();
+  if (a.chipT.full()) m.hChip.push(a.chipT.mean());
+  else m.hChip.pushGap();
 }
 
 // -----------------------------------------------------------------------------
@@ -282,6 +526,7 @@ static inline void gxModelUpdateTrends(GxModel& m) {
   GxFit ft;
   m.tTrendValid = m.tValid && m.hT.lastValid() && gxFitLast(m.hT, 120, ft) && ft.n >= 24;  // >= 2 minutes of data
   if (m.tTrendValid) m.tTrend10 = ft.slope * (600.f / GX_HIST_PERIOD_S);
+  gxUpdateRun(m);
 }
 
 // -----------------------------------------------------------------------------
@@ -300,27 +545,38 @@ static inline void gxModelUpdateTrends(GxModel& m) {
 #define GX_COL_VOC GX_RGB(178, 132, 255)
 #define GX_COL_VOC2 GX_RGB(255, 120, 220)
 
-static inline GxRGB gxGradCo2(float t) {
-  static const GxRGB s[] = {GX_RGB(30, 230, 190), GX_RGB(64, 196, 255), GX_RGB(150, 124, 255), GX_RGB(255, 110, 190),
-                            GX_RGB(255, 84, 96)};
-  return gxGrad(s, 5, t);
+static inline GxRGB gxLevelColor(uint8_t lv) {
+  static const GxRGB c[] = {GX_RGB(56, 232, 186), GX_RGB(255, 208, 92), GX_RGB(255, 138, 76), GX_RGB(255, 62, 92)};
+  return c[lv & 3];
 }
 
-static inline GxRGB gxCo2Color(float ppm) { return gxGradCo2((ppm - 400.f) / 1600.f); }
-
-static inline const char* gxCo2Label(float ppm) {
-  if (ppm < 600.f) return "EXCELLENT";
-  if (ppm < 800.f) return "GOOD";
-  if (ppm < 1000.f) return "FAIR";
-  if (ppm < 1500.f) return "POOR";
-  return "VENTILATE";
+// Colour along the CO2 ring: the zones, with a soft edge between them
+static inline GxRGB gxGradZonesCo2(float t) {
+  const GxZones& z = kGxZonesCo2;
+  int i = 0;
+  while (i + 1 < z.n && t >= z.pos[i + 1]) i++;
+  const GxRGB c = gxLevelColor(z.lv[i]);
+  const float toNext = z.pos[i + 1] - t;
+  if (i + 1 < z.n && toNext < 0.03f) return gxLerp(c, gxLevelColor(z.lv[i + 1]), 0.5f * (1.f - toNext / 0.03f));
+  if (i > 0 && t - z.pos[i] < 0.03f) return gxLerp(c, gxLevelColor(z.lv[i - 1]), 0.5f * (1.f - (t - z.pos[i]) / 0.03f));
+  return c;
 }
+static inline GxRGB gxCo2Color(float ppm) { return gxGradZonesCo2(gxZonePos(kGxZonesCo2, ppm)); }
 
-static inline const char* gxVocLabel(float idx) {
-  if (idx < 80.f) return "cleaner than usual";
-  if (idx <= 150.f) return "typical";
-  if (idx <= 250.f) return "elevated";
-  return "high";
+
+// Bar with the zones of a scale; the dot marks the value.
+static inline void gxZoneBar(GxCanvas& cv, float x0, float x1, float y, const GxZones& z, bool ok, float v) {
+  const float w = x1 - x0;
+  for (int i = 0; i < z.n; i++) {
+    const float a = x0 + w * z.pos[i] + (i ? 1.6f : 0.f), b = x0 + w * z.pos[i + 1] - (i + 1 < z.n ? 1.6f : 0.f);
+    gxLine(cv, a, y, b, y, 2.2f, gxLevelColor(z.lv[i]), ok ? 120 : 45);
+  }
+  if (!ok) return;
+  const GxRGB c = gxLevelColor(gxZoneLevel(z, v));
+  const float x = x0 + w * gxClampf(gxZonePos(z, v), 0.012f, 0.988f);
+  gxGlow(cv, x, y, 8.f, c, 150);
+  gxDisc(cv, x, y, 3.4f, GX_RGB(250, 252, 255), 255);
+  gxDisc(cv, x, y, 1.9f, c, 255);
 }
 
 // "hh:mm:ss" on the first day, then "5d 03:04"
@@ -365,7 +621,8 @@ static inline void gxDrawSparkle(GxCanvas& cv, float x, float y, float r, GxRGB 
 }
 
 // -----------------------------------------------------------------------------
-// Header: title, LIVE pulse + uptime, page dots
+// Header: title, LIVE dot + uptime, page dots. The line below fills up while the
+// next average is being collected; the dot blinks once when it is shown.
 // -----------------------------------------------------------------------------
 static inline void gxDrawHeader(GxCanvas& cv, const GxModel& m, GxRect r) {
   (void)r;
@@ -388,24 +645,26 @@ static inline void gxDrawHeader(GxCanvas& cv, const GxModel& m, GxRect r) {
   gxText(cv, &gxFontLabel, xs, 16, st, sc, 255, 1);
   float dotX = (float)xs - 8.f, dotY = 12.5f;
   if (subEnd < (int)dotX - 7) gxText(cv, &gxFontLabel, subX, 16, sub, GX_COL_FAINT, 255, 1);  // only if it fits
-  float p = 0.5f - 0.5f * cosf(m.pulse * 6.2831853f);
-  gxGlow(cv, dotX, dotY, 5.f + 4.f * p, sc, (int)(70.f + 90.f * p));
+  float p = m.flash;
+  gxGlow(cv, dotX, dotY, 6.f + 5.f * p, sc, (int)(80.f + 130.f * p));
   gxDisc(cv, dotX, dotY, 2.4f, sc, 255);
 
   // page dots
   for (int i = 0; i < m.pageCount; i++) {
-    float px = 293.f + (float)i * 9.f;
+    float px = 289.f + (float)i * 8.f;
     if (i == m.page) {
       gxLine(cv, px - 2.f, 12.5f, px + 2.f, 12.5f, 4.f, GX_RGB(230, 232, 255), 255);
     } else {
       gxDisc(cv, px, 12.5f, 1.8f, GX_COL_FAINT, 200);
     }
   }
-  // hairline with soft fade at both ends
+  // hairline with soft fade at both ends, brighter up to the collected share
+  const float edge = any ? 34.f * (float)m.avgStep : 0.f;
   for (int x = 8; x < 312; x++) {
     float t = (float)(x - 8) / 304.f;
     float f = sinf(t * 3.14159265f);
-    gxBlend(cv, x, 23, gxLerp(GX_RGB(150, 120, 255), GX_RGB(80, 200, 255), t), (int)(70.f * f));
+    float lit = gxClampf((edge - (float)(x - 8)) / 34.f, 0.f, 1.f);
+    gxBlend(cv, x, 23, gxLerp(GX_RGB(150, 120, 255), GX_RGB(80, 200, 255), t), (int)((60.f + 110.f * lit) * f));
   }
 }
 
@@ -414,24 +673,37 @@ static inline void gxDrawHeader(GxCanvas& cv, const GxModel& m, GxRect r) {
 // -----------------------------------------------------------------------------
 static inline void gxDrawCo2Card(GxCanvas& cv, const GxModel& m, GxRect r) {
   bool ok = m.co2Valid;
-  float ppm = m.co2Show;
-  GxRGB col = ok ? gxCo2Color(ppm) : GX_COL_FAINT;
-  gxGlassCard(cv, r, 12.f, col, ok ? 46 : 0);
+  float ppm = m.co2;
+  float fl = (m.flashMask & GX_NEW_CO2) ? m.flash : 0.f;  // blink of a renewed value
+  const uint8_t lv = gxZoneLevel(kGxZonesCo2, ppm);
+  GxRGB col = ok ? gxLevelColor(lv) : GX_COL_FAINT;
+  gxGlassCard(cv, r, 12.f, col, ok ? 46 + (int)(60.f * fl) : 0);
 
   int lx = r.x + 12, ly = r.y + 17;
   int w = gxText(cv, &gxFontLabel, lx, ly, "CO", GX_COL_MUTED, 255, 1);
   gxText(cv, &gxFontLabel, lx + w + 1, ly + 3, "2", GX_COL_MUTED, 220);
   gxText(cv, &gxFontLabel, r.x + r.w - 12, ly, "PPM", GX_COL_FAINT, 255, 1, 2);
 
-  float cx = (float)r.x + (float)r.w * 0.5f, cy = (float)r.y + 70.f;
-  float frac = ok ? (ppm - 400.f) / 1600.f : 0.f;
-  if (ok) gxGlow(cv, cx, cy, 40.f, col, 26);
-  gxRing(cv, cx, cy, 45.f, 8.f, 135.f, 270.f, frac, gxGradCo2, GX_RGB(120, 130, 200), 46, 5.f, 70);
+  float cx = (float)r.x + (float)r.w * 0.5f, cy = (float)r.y + 69.f;
+  if (ok) gxGlow(cv, cx, cy, 40.f, col, 26 + (int)(50.f * fl));
+  // the zones as a dim track with the limits next to it, then the value on top
+  const GxZones& z = kGxZonesCo2;
+  for (int i = 0; i < z.n; i++) {
+    const float a = 135.f + 270.f * z.pos[i], b = 135.f + 270.f * z.pos[i + 1];
+    const float pa = i ? 6.f : 0.f, pb = i + 1 < z.n ? 6.f : 0.f;  // room for the round ends
+    gxRing(cv, cx, cy, 43.f, 6.5f, a + pa, b - a - pa - pb, 0.f, gxGradZonesCo2, gxLevelColor(z.lv[i]), ok ? 72 : 40, 0.f, 0);
+    if (i > 0) {
+      char t[4] = {(char)('0' + (int)(z.at[i] / 1000.f)), 'k', 0, 0};
+      const float th = a * 0.01745329f;
+      gxText(cv, &gxFontSmall, (int)lroundf(cx + 56.f * cosf(th)), (int)lroundf(cy + 55.f * sinf(th)) + 4, t, gxLevelColor(z.lv[i]), 200, 0, 1);
+    }
+  }
+  if (ok) gxRing(cv, cx, cy, 43.f, 6.5f, 135.f, 270.f, gxZonePos(z, ppm), gxGradZonesCo2, col, 0, 5.f, 80);
 
   char buf[16];
   if (ok) {
     gxFmtPpm(buf, sizeof(buf), ppm);
-    gxText(cv, &gxFontHero, (int)cx, (int)cy + 11, buf, GX_COL_TEXT, 255, -1, 1);
+    gxText(cv, &gxFontHero, (int)cx, (int)cy + 11, buf, gxLerp(GX_COL_TEXT, col, 0.7f * fl), 255, -1, 1);
     // AI trend under the number (kept inside the ring opening)
     char tb[20];
     if (!m.aiFitValid) {
@@ -450,15 +722,26 @@ static inline void gxDrawCo2Card(GxCanvas& cv, const GxModel& m, GxRect r) {
       else gxTriangle(cv, ax - 3.f, ay - 2.2f, ax + 3.f, ay - 2.2f, ax, ay + 3.f, ac, 235);
       gxText(cv, &gxFontSmall, tx + 9, (int)cy + 26, tb, GX_COL_MUTED);
     }
-    const char* lab = gxCo2Label(ppm);
-    int lw = gxTextWidth(&gxFontLabel, lab, 2);
-    int bx = (int)cx - (lw + 10) / 2;
-    gxDisc(cv, (float)bx + 2.5f, (float)(r.y + r.h - 13) - 3.5f, 2.6f, col, 255);
-    gxText(cv, &gxFontLabel, bx + 10, r.y + r.h - 13, lab, col, 255, 2);
+    // the verdict
+    static const char* const big[] = {"\001", "\002", "\003", "\004"};
+    const int lw = gxTextWidth(&gxThaiBig, big[lv]);
+    const int bx = (int)cx - (lw + 11) / 2, by = r.y + r.h - 13;
+    gxGlow(cv, (float)bx + 3.f, (float)by - 5.f, 9.f, col, 120);
+    gxDisc(cv, (float)bx + 3.f, (float)by - 5.f, 3.2f, col, 255);
+    gxText(cv, &gxThaiBig, bx + 11, by, big[lv], col);
   } else {
     gxText(cv, &gxFontHero, (int)cx, (int)cy + 11, "--", GX_COL_FAINT, 255, 0, 1);
-    const char* msg = (m.scdSt == GX_SENS_ABSENT) ? "NOT FOUND" : (m.scdSt == GX_SENS_ERROR ? "SENSOR ERROR" : "WARMING UP");
-    gxText(cv, &gxFontLabel, (int)cx, r.y + r.h - 13, msg, m.scdSt == GX_SENS_ERROR ? GX_COL_BAD : GX_COL_WARN, 255, 1, 1);
+    const char* msg = m.scdSt == GX_SENS_ABSENT ? GX_TH_NO_SENSOR : (m.scdSt == GX_SENS_ERROR ? GX_TH_SENSOR_ERR : GX_TH_SENSOR_WARM);
+    buf[0] = 0;
+    if (m.scdSt == GX_SENS_OK) {
+      msg = GX_TH_COLLECT;
+      snprintf(buf, sizeof(buf), "%d/%d", (int)m.co2N, GX_AVG_N);
+    }
+    const int ww = gxTextWidth(&gxThai, msg), nw = buf[0] ? gxTextWidth(&gxFontLabel, buf) + 6 : 0;
+    const GxRGB mc = m.scdSt == GX_SENS_ERROR ? GX_COL_BAD : GX_COL_WARN;
+    const int mx = (int)cx - (ww + nw) / 2, my = r.y + r.h - 13;
+    gxText(cv, &gxThai, mx, my, msg, mc);
+    if (buf[0]) gxText(cv, &gxFontLabel, mx + ww + 6, my, buf, mc);
   }
 }
 
@@ -504,12 +787,14 @@ static inline void gxDrawMetricCard(GxCanvas& cv, const GxModel& m, GxRect r, in
   bool valid;
   float show;
   float minSpan;
+  const GxZones* z = kind == GX_CARD_TEMP ? &kGxZonesHeat : (kind == GX_CARD_RH ? &kGxZonesRh : &kGxZonesVoc);
   switch (kind) {
-    case GX_CARD_TEMP: hs = &m.hT; c1 = GX_COL_TEMP; c2 = GX_COL_TEMP2; label = "TEMPERATURE"; valid = m.tValid; show = m.tShow; minSpan = 1.0f; break;
-    case GX_CARD_RH: hs = &m.hRH; c1 = GX_COL_RH; c2 = GX_COL_RH2; label = "HUMIDITY"; valid = m.rhValid; show = m.rhShow; minSpan = 4.0f; break;
-    default: hs = &m.hVOC; c1 = GX_COL_VOC; c2 = GX_COL_VOC2; label = "VOC INDEX"; valid = m.vocValid; show = m.vocShow; minSpan = 20.f; break;
+    case GX_CARD_TEMP: hs = &m.hT; c1 = GX_COL_TEMP; c2 = GX_COL_TEMP2; label = m.feelsValid ? "TEMP" : "TEMPERATURE"; valid = m.tValid; show = m.tC; minSpan = 1.0f; break;
+    case GX_CARD_RH: hs = &m.hRH; c1 = GX_COL_RH; c2 = GX_COL_RH2; label = "HUMIDITY"; valid = m.rhValid; show = m.rh; minSpan = 4.0f; break;
+    default: hs = &m.hVOC; c1 = GX_COL_VOC; c2 = GX_COL_VOC2; label = "VOC INDEX"; valid = m.vocValid; show = m.voc; minSpan = 20.f; break;
   }
-  gxGlassCard(cv, r, 10.f, c1, valid ? 30 : 0);
+  float fl = (m.flashMask & (kind == GX_CARD_VOC ? GX_NEW_VOC : GX_NEW_TH)) ? m.flash : 0.f;  // blink of a renewed value
+  gxGlassCard(cv, r, 10.f, c1, valid ? 30 + (int)(60.f * fl) : 0);
 
   // sparkline (behind the text)
   float lo, hi;
@@ -518,21 +803,23 @@ static inline void gxDrawMetricCard(GxCanvas& cv, const GxModel& m, GxRect r, in
     if (span < minSpan) span = minSpan;
     lo = mid - span * 0.6f;
     hi = mid + span * 0.6f;
-    GxRect pr = {(int16_t)(r.x + 8), (int16_t)(r.y + 17), (int16_t)(r.w - 16), (int16_t)(r.h - 22)};
-    GxPlotStyle st = {c1, c2, 1.2f, 30, 0, 105, false};
+    GxRect pr = {(int16_t)(r.x + 8), (int16_t)(r.y + 17), (int16_t)(r.w - 16), (int16_t)(r.h - 27)};
+    GxPlotStyle st = {c1, c2, 1.2f, 24, 0, 80, false};
     gxPlotSeries(cv, pr, *hs, lo, hi, st);
   }
 
-  gxText(cv, &gxFontLabel, r.x + 10, r.y + 14, label, GX_COL_MUTED, 255, 1);
+  const int lw = gxText(cv, &gxFontLabel, r.x + 10, r.y + 14, label, GX_COL_MUTED, 255, 1);
 
-  // value + second line (a shorter variant is used if the first does not fit)
-  char vb[16], sb[40], sb2[40];
+  // value + second line (left out if it does not fit next to the value)
+  char vb[16], sb[40];
+  const char* word = NULL;  // no value: why
   const char* unit = "";
-  sb[0] = sb2[0] = 0;
+  sb[0] = 0;
   bool arrow = false;
   if (!valid) {
     snprintf(vb, sizeof(vb), "--");
     bool absent, error;
+    int got = kind == GX_CARD_VOC ? m.vocN : m.thN;
     if (kind == GX_CARD_VOC) {
       absent = m.sgpSt == GX_SENS_ABSENT;
       error = m.sgpSt == GX_SENS_ERROR;
@@ -540,41 +827,57 @@ static inline void gxDrawMetricCard(GxCanvas& cv, const GxModel& m, GxRect r, in
       absent = m.shtSt == GX_SENS_ABSENT && m.scdSt == GX_SENS_ABSENT;
       error = !absent && m.shtSt != GX_SENS_INIT && m.scdSt != GX_SENS_INIT;
     }
-    if (absent) snprintf(sb, sizeof(sb), "sensor not found");
-    else if (error) snprintf(sb, sizeof(sb), "sensor error");
-    else if (kind == GX_CARD_VOC && m.vocWarmupS > 0) snprintf(sb, sizeof(sb), "sensor warm-up %ds", m.vocWarmupS);
-    else snprintf(sb, sizeof(sb), "waiting for data");
+    if (got > 0) {
+      word = GX_TH_COLLECT;
+      snprintf(sb, sizeof(sb), "%d/%d", got, GX_AVG_N);
+    } else if (absent) {
+      word = GX_TH_NO_SENSOR;
+    } else if (error) {
+      word = GX_TH_SENSOR_ERR;
+    } else if (kind == GX_CARD_VOC && m.vocWarmupS > 0) {
+      word = GX_TH_SENSOR_WARM;
+      snprintf(sb, sizeof(sb), "%d s", m.vocWarmupS);
+    } else {
+      word = GX_TH_WAITING;
+    }
   } else if (kind == GX_CARD_TEMP) {
     snprintf(vb, sizeof(vb), "%.1f", (double)show);
     unit = GX_DEG "C";
     arrow = m.tTrendValid && fabsf(m.tTrend10) >= 0.1f;
-    if (m.feelsValid) snprintf(sb, sizeof(sb), "feels %.1f" GX_DEG, (double)m.feelsC);
-    else if (arrow) snprintf(sb, sizeof(sb), "%+.1f" GX_DEG " / 10 min", (double)m.tTrend10);
+    if (m.feelsValid && valid) {
+      char fb[16];
+      snprintf(fb, sizeof(fb), "feels %.0f" GX_DEG, (double)m.feelsC);
+      gxText(cv, &gxFontSmall, r.x + 10 + lw + 8, r.y + 14, fb, GX_COL_FAINT);
+    }
+    if (arrow) snprintf(sb, sizeof(sb), "%+.1f" GX_DEG " / 10 min", (double)m.tTrend10);
     else if (m.tTrendValid) snprintf(sb, sizeof(sb), "steady");
   } else if (kind == GX_CARD_RH) {
     snprintf(vb, sizeof(vb), "%.1f", (double)show);
     unit = "%";
-    snprintf(sb, sizeof(sb), "dew point %.1f" GX_DEG, (double)m.dewC);
+    snprintf(sb, sizeof(sb), "dew %.0f" GX_DEG, (double)m.dewC);
   } else {
     snprintf(vb, sizeof(vb), "%d", (int)(show + 0.5f));
     if (m.vocSettling) {
       snprintf(sb, sizeof(sb), "adapting...");
     } else if (m.sgp41 && m.noxValid) {
-      int nox = (int)(m.nox + 0.5f);
-      snprintf(sb, sizeof(sb), "%s  NOx %d", gxVocLabel(show), nox);
-      snprintf(sb2, sizeof(sb2), "%s  NOx %d", show < 80.f ? "clean" : gxVocLabel(show), nox);
-    } else {
-      snprintf(sb, sizeof(sb), "%s", gxVocLabel(show));
+      snprintf(sb, sizeof(sb), "NOx %d", (int)(m.nox + 0.5f));
     }
   }
 
-  int xr = r.x + r.w - 10, yb = r.y + 31;
+  // what the value means: zones, marker and one word. For the temperature it is
+  // what the air feels like (heat and humidity together) that counts.
+  const float judged = (kind == GX_CARD_TEMP && m.feelsValid) ? m.feelsC : show;
+  const uint8_t lv = gxZoneLevel(*z, judged);
+  gxZoneBar(cv, (float)r.x + 11.f, (float)(r.x + r.w) - 11.f, (float)(r.y + r.h) - 5.5f, *z, valid, judged);
+
+  int xr = r.x + r.w - 10, yb = r.y + 28;
   int uw = unit[0] ? gxText(cv, &gxFontSmall, xr, yb, unit, GX_COL_MUTED, 255, 0, 2) : 0;
   int vx = xr - uw - (uw ? 2 : 0);
-  vx -= gxText(cv, &gxFontValue, vx, yb, vb, valid ? GX_COL_TEXT : GX_COL_FAINT, 255, 0, 2);
+  vx -= gxText(cv, &gxFontValue, vx, yb, vb, valid ? gxLerp(GX_COL_TEXT, c1, 0.7f * fl) : GX_COL_FAINT, 255, 0, 2);
 
   // second line with optional trend arrow (temperature)
-  int sx = r.x + 10, sy = r.y + 32;
+  int sx = r.x + 10, sy = r.y + 29;
+  if (valid && !(kind == GX_CARD_VOC && m.vocSettling)) sx += gxText(cv, &gxThai, sx, sy, kind == GX_CARD_TEMP ? gxLevelWord(lv) : gxComfortWord(lv), gxLevelColor(lv)) + 6;
   if (arrow) {
     bool up = m.tTrend10 > 0.f;
     float ax = (float)sx + 3.5f, ay = (float)sy - 4.f;
@@ -582,8 +885,9 @@ static inline void gxDrawMetricCard(GxCanvas& cv, const GxModel& m, GxRect r, in
     else gxTriangle(cv, ax - 3.5f, ay - 2.5f, ax + 3.5f, ay - 2.5f, ax, ay + 3.5f, GX_COL_RH, 230);
     sx += 10;
   }
+  if (word) sx += gxText(cv, &gxThai, sx, sy, word, GX_COL_MUTED) + 6;
   const char* line = sb;
-  if (sb2[0] && sx + gxTextWidth(&gxFontSmall, sb) > vx - 6) line = sb2;
+  if (valid && sx + gxTextWidth(&gxFontSmall, line) > vx - 4) line = "";
   if (line[0]) gxText(cv, &gxFontSmall, sx, sy, line, GX_COL_FAINT);
 }
 
@@ -603,8 +907,9 @@ static inline void gxDrawTrends(GxCanvas& cv, const GxModel& m, GxRect r) {
   gxFmtRate(rate, sizeof(rate), m.aiSlopePerMin);
   if (!m.co2Valid) {
     const char* why = m.scdSt == GX_SENS_ABSENT ? "CO2 sensor not found" : (m.scdSt == GX_SENS_ERROR ? "CO2 sensor error" : "sensor warming up");
-    snprintf(msg, sizeof(msg), "%s", why);
-    mc = m.scdSt == GX_SENS_INIT ? GX_COL_MUTED : GX_COL_WARN;
+    if (m.scdSt == GX_SENS_OK) snprintf(msg, sizeof(msg), "averaging %u/%d", (unsigned)m.co2N, GX_AVG_N);
+    else snprintf(msg, sizeof(msg), "%s", why);
+    mc = (m.scdSt == GX_SENS_INIT || m.scdSt == GX_SENS_OK) ? GX_COL_MUTED : GX_COL_WARN;
   } else {
     switch (m.aiState) {
       case GX_AI_RISING:
@@ -720,11 +1025,11 @@ static inline void gxDrawTrends(GxCanvas& cv, const GxModel& m, GxRect r) {
   char vb[24];
   int vx = r.x + r.w - 12;
   if (m.tValid) {
-    snprintf(vb, sizeof(vb), "%.1f" GX_DEG, (double)m.tShow);
+    snprintf(vb, sizeof(vb), "%.1f" GX_DEG, (double)m.tC);
     gxText(cv, &gxFontSmall, vx, p2.y + 12, vb, GX_COL_TEMP, 255, 0, 2);
   }
   if (m.rhValid) {
-    snprintf(vb, sizeof(vb), "%.0f%%", (double)m.rhShow);
+    snprintf(vb, sizeof(vb), "%.0f%%", (double)m.rh);
     gxText(cv, &gxFontSmall, vx, p2.y + 26, vb, GX_COL_RH, 255, 0, 2);
   }
 }
@@ -743,6 +1048,80 @@ static inline void gxStatusChip(GxCanvas& cv, int x, int yb, uint8_t st) {
   } else {
     gxLine(cv, cx - 2.8f, cy - 2.8f, cx + 2.8f, cy + 2.8f, 1.6f, GX_COL_BAD, 255);
     gxLine(cv, cx - 2.8f, cy + 2.8f, cx + 2.8f, cy - 2.8f, 1.6f, GX_COL_BAD, 255);
+  }
+}
+
+// Thermometer: the column rises with the value, the colour is the level
+static inline void gxThermometer(GxCanvas& cv, float x, float yTop, float yBulb, bool ok, float frac, GxRGB c) {
+  gxLine(cv, x, yTop, x, yBulb, 8.f, GX_RGB(150, 165, 225), 60);
+  gxDisc(cv, x, yBulb, 6.6f, GX_RGB(150, 165, 225), 60);
+  gxLine(cv, x, yTop, x, yBulb, 5.f, GX_RGB(8, 10, 28), 170);
+  if (!ok) {
+    gxDisc(cv, x, yBulb, 4.4f, GX_COL_FAINT, 120);
+    return;
+  }
+  gxGlow(cv, x, yBulb, 13.f, c, 110);
+  gxDisc(cv, x, yBulb, 4.6f, c, 255);
+  gxLine(cv, x, yBulb - (yBulb - yTop) * gxClampf(frac, 0.06f, 1.f), x, yBulb, 3.2f, c, 255);
+  gxLine(cv, x - 0.9f, yTop + 1.f, x - 0.9f, yBulb - 7.f, 0.8f, GX_RGB(255, 255, 255), 70);
+}
+
+// Boards page: how warm every board is, compared with the air, and how long the
+// main board can go on like this
+static inline void gxDrawBoards(GxCanvas& cv, const GxModel& m, GxRect r) {
+  const uint8_t chipLv = gxZoneLevel(kGxZonesChip, m.chipC);
+  gxGlassCard(cv, r, 12.f, m.chipValid ? gxLevelColor(chipLv) : GX_COL_FAINT, m.chipValid ? 26 : 0);
+  gxText(cv, &gxThai, r.x + 12, r.y + 18, GX_TH_HEAT, GX_COL_TEXT);
+  if (m.roomValid) gxText(cv, &gxThai, r.x + r.w - 12, r.y + 18, GX_TH_OVER_ROOM, GX_COL_FAINT, 255, 0, 2);
+
+  struct Board {
+    const char* name;
+    bool ok, room;
+    float c;
+    const char* none;
+  } b[4] = {
+      {"LILYGO", m.chipValid, false, m.chipC, "--"},
+      {"SCD41", m.scdBoardValid, false, m.scdBoardC, "--"},
+      {"SHT45", m.roomValid, true, m.roomC, "--"},
+      {m.sgp41 ? "SGP41" : "SGP4x", false, false, 0.f, "--"},
+  };
+  char t[24];
+  for (int i = 0; i < 4; i++) {
+    const int x = r.x + 10 + i * 74;
+    const uint8_t lv = gxZoneLevel(kGxZonesChip, b[i].c);
+    const GxRGB c = b[i].room ? GX_COL_RH : gxLevelColor(lv);
+    gxText(cv, &gxFontLabel, x + 2, r.y + 38, b[i].name, b[i].ok ? GX_COL_TEXT : GX_COL_MUTED, 255, 1);
+    gxThermometer(cv, (float)x + 9.f, (float)r.y + 50.f, (float)r.y + 90.f, b[i].ok, gxZonePos(kGxZonesChip, b[i].c), c);
+    if (b[i].ok) {
+      snprintf(t, sizeof(t), "%.0f" GX_DEG, (double)b[i].c);
+      gxText(cv, &gxFontValue, x + 21, r.y + 68, t, GX_COL_TEXT);
+      if (!b[i].room && m.roomValid) {
+        snprintf(t, sizeof(t), "%+.1f" GX_DEG, (double)(b[i].c - m.roomC));
+        gxText(cv, &gxFontSmall, x + 22, r.y + 82, t, GX_COL_MUTED);
+      }
+      if (b[i].room) gxText(cv, &gxThai, x + 22, r.y + 97, GX_TH_ROOM, c);
+      else gxText(cv, &gxThai, x + 22, r.y + 97, gxHeatWord(lv), c);
+    } else {
+      gxText(cv, &gxFontValue, x + 21, r.y + 68, b[i].none, GX_COL_FAINT);
+      if (i == 3) gxText(cv, &gxThai, x + 21, r.y + 97, GX_TH_NO_THERMO, GX_COL_FAINT);
+    }
+  }
+
+  // how much longer
+  const int y = r.y + r.h - 11;
+  for (int x = r.x + 12; x < r.x + r.w - 12; x++) gxBlend(cv, x, y - 16, GX_RGB(150, 165, 225), 40);
+  int x = r.x + 12 + gxText(cv, &gxThai, r.x + 12, y, GX_TH_RUN, GX_COL_MUTED) + 8;
+  switch (m.runState) {
+    case GX_RUN_STEADY: gxText(cv, &gxThai, x, y, GX_TH_OVER24, GX_COL_OK); break;
+    case GX_RUN_WARMUP: gxText(cv, &gxThai, x, y, GX_TH_WARMUP, GX_COL_OK); break;
+    case GX_RUN_TOO_HOT: gxText(cv, &gxThai, x, y, GX_TH_TOO_HOT, GX_COL_BAD); break;
+    case GX_RUN_RISING:
+      x += gxText(cv, &gxThai, x, y, GX_TH_ABOUT, GX_COL_WARN) + 5;
+      snprintf(t, sizeof(t), m.runH < 10.f ? "%.1f" : "%.0f", (double)m.runH);
+      x += gxText(cv, &gxFontLabel, x, y, t, GX_COL_WARN) + 5;
+      gxText(cv, &gxThai, x, y, GX_TH_HOURS, GX_COL_WARN);
+      break;
+    default: gxText(cv, &gxThai, x, y, GX_TH_MEASURING, GX_COL_FAINT); break;
   }
 }
 
@@ -804,13 +1183,22 @@ static inline void gxDrawSystem(GxCanvas& cv, const GxModel& m, GxRect r) {
   } else {
     gxText(cv, &gxFontLabel, x0, y, "CLOUD", GX_COL_MUTED, 255, 1);
     GxRGB cc = GX_COL_WARN;
+    const char* word = "";
+    b[0] = 0;
     switch (m.cloudSt) {
-      case GX_CLOUD_ONLINE: snprintf(b, sizeof(b), "online   id %s", m.cloudId); cc = GX_COL_OK; break;
-      case GX_CLOUD_WIFI: snprintf(b, sizeof(b), "Wi-Fi ok, contacting server..."); break;
-      case GX_CLOUD_CONNECTING: snprintf(b, sizeof(b), "joining Wi-Fi..."); break;
-      default: snprintf(b, sizeof(b), "no connection - retrying"); cc = GX_COL_BAD; break;
+      case GX_CLOUD_ONLINE: word = GX_TH_NET_OK; snprintf(b, sizeof(b), "id %s", m.cloudId); cc = GX_COL_OK; break;
+      case GX_CLOUD_WIFI: word = GX_TH_NET_SEND; break;
+      case GX_CLOUD_CONNECTING: word = GX_TH_NET_JOIN; break;
+      default: {
+        // say what is wrong, not only that something is
+        static const char* const why[] = {GX_TH_NET_FAIL, GX_TH_NET_NOAP, GX_TH_NET_PASS, GX_TH_NET_FAIL, GX_TH_NET_DHCP, GX_TH_NET_SERVER, GX_TH_NET_HTTP};
+        word = why[m.cloudWhy <= GX_WHY_HTTP ? m.cloudWhy : 0];
+        if (m.cloudWhy >= GX_WHY_SERVER) snprintf(b, sizeof(b), "(%d)", m.cloudCode);
+        cc = GX_COL_BAD;
+      }
     }
-    gxText(cv, &gxFontSmall, xv, y, b, cc);
+    const int w = gxText(cv, &gxThai, xv, y, word, cc);
+    if (b[0]) gxText(cv, &gxFontSmall, xv + w + 8, y, b, cc);
   }
 }
 
@@ -850,6 +1238,7 @@ static inline void gxDrawPage(GxCanvas& cv, const GxModel& m) {
     if (gxHits(cv, kGxCardVOC)) gxDrawMetricCard(cv, m, kGxCardVOC, GX_CARD_VOC);
   } else if (gxHits(cv, kGxBigCard)) {
     if (m.page == 1) gxDrawTrends(cv, m, kGxBigCard);
+    else if (m.page == 2) gxDrawBoards(cv, m, kGxBigCard);
     else gxDrawSystem(cv, m, kGxBigCard);
   }
 }

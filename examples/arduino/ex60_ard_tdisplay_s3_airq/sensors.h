@@ -64,7 +64,7 @@
 #define SNS_I2C_HZ 100000  // SCD41 datasheet: SCL max 100 kHz
 #endif
 #ifndef SNS_SHT_PERIOD_MS
-#define SNS_SHT_PERIOD_MS 2000  // SHT45 every 2 s (keeps self-heating negligible)
+#define SNS_SHT_PERIOD_MS 1000  // SHT45 once a second (busy 8 ms per second: self-heating is negligible)
 #endif
 #ifndef SNS_AMBIENT_PRESSURE_PA
 #define SNS_AMBIENT_PRESSURE_PA 0  // 0 = keep SCD41 default (101300 Pa); else e.g. 95000
